@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scout · research agent</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fafaf9; --fg: #1c1917; --dim: #78716c; --line: #e7e5e4; --card: #fff; --accent: #2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0c0a09; --fg: #f5f5f4; --dim: #a8a29e; --line: #292524; --card: #1c1917; --accent: #60a5fa; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.6 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 20px 96px; }
+  h1 { margin: 0; font-size: 28px; } h1 + p { margin: 4px 0 28px; color: var(--dim); }
+  form { display: flex; gap: 8px; }
+  input, select, button { font: inherit; color: inherit; }
+  input[type=text], select { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+  button { padding: 10px 16px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; white-space: nowrap; }
+  button.ghost { background: none; color: var(--dim); padding: 6px 10px; }
+  button:disabled { opacity: .5; cursor: default; }
+  section { margin-top: 32px; } h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
+  .step { display: grid; grid-template-columns: 90px 1fr auto; gap: 8px; align-items: start; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); margin-bottom: 8px; }
+  .step .why { grid-column: 2 / 4; font-size: 13px; color: var(--dim); margin: 0; }
+  .step .status { grid-column: 2 / 4; font-size: 13px; margin: 0; }
+  .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+  .error { color: #dc2626; }
+  #report { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 4px 24px; }
+  #report h2 { font-size: 20px; text-transform: none; letter-spacing: 0; color: var(--fg); }
+  a { color: var(--accent); } sup a { text-decoration: none; }
+  ol.sources { font-size: 14px; color: var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Scout</h1>
+  <p>A research agent. It plans its searches and waits for your approval before running anything, then writes a report that cites its sources.</p>
+
+  <form id="topic-form">
+    <label for="topic" hidden>Research topic</label>
+    <input type="text" id="topic" placeholder="e.g. How does HNSW vector search work?" required minlength="3" maxlength="500">
+    <button id="plan-btn">Plan</button>
+  </form>
+  <p id="msg" role="status"></p>
+
+  <section id="plan-sec" hidden>
+    <h2>Plan: review, edit or remove steps, then approve</h2>
+    <div id="steps"></div>
+    <div class="actions">
+      <button class="ghost" id="add-btn" type="button">+ Add step</button>
+      <button id="run-btn" type="button">Approve and run</button>
+    </div>
+  </section>
+
+  <section id="report-sec" hidden>
+    <h2>Report</h2>
+    <div id="report" aria-live="polite"></div>
+    <h2>Sources</h2>
+    <ol class="sources" id="sources"></ol>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const say = (text, isError) => { $("msg").textContent = text; $("msg").className = isError ? "error" : ""; };
+const sourceUrls = {};
+
+function addStep(step = { tool: "web_search", query: "", why: "" }) {
+  const row = document.createElement("div");
+  row.className = "step";
+  row.innerHTML = `
+    <select aria-label="Tool"><option value="web_search">Web</option><option value="search_docs">Docs</option></select>
+    <input type="text" aria-label="Search query" maxlength="200" value="${esc(step.query)}">
+    <button class="ghost" type="button" aria-label="Remove step">✕</button>
+    <p class="why">${esc(step.why || "")}</p>
+    <p class="status"></p>`;
+  row.querySelector("select").value = step.tool;
+  row.querySelector("button").onclick = () => row.remove();
+  $("steps").append(row);
+}
+
+async function post(path, body) {
+  const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err.detail === "string" ? err.detail : `Request failed (${res.status})`);
+  }
+  return res;
+}
+
+$("topic-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("plan-btn").disabled = true;
+  $("report-sec").hidden = true;
+  say("Planning…");
+  try {
+    const steps = await (await post("/api/plan", { topic: $("topic").value })).json();
+    $("steps").innerHTML = "";
+    steps.forEach(addStep);
+    $("plan-sec").hidden = false;
+    say("");
+  } catch (err) { say(err.message, true); }
+  $("plan-btn").disabled = false;
+};
+
+$("add-btn").onclick = () => addStep();
+
+$("run-btn").onclick = async () => {
+  const rows = [...$("steps").children];
+  const steps = rows.map((r) => ({ tool: r.querySelector("select").value, query: r.querySelector("input").value.trim() }))
+    .filter((s) => s.query);
+  if (!steps.length) return say("Add at least one step with a query.", true);
+  if (steps.length > 8) return say("At most 8 steps.", true);
+
+  const live = rows.filter((r) => r.querySelector("input").value.trim());
+  $("run-btn").disabled = $("plan-btn").disabled = true;
+  $("report").innerHTML = "<p>Researching…</p>";
+  $("sources").innerHTML = "";
+  $("report-sec").hidden = false;
+  say("");
+  let md = "";
+  try {
+    const res = await post("/api/run", { topic: $("topic").value, steps });
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines.filter(Boolean)) {
+        const ev = JSON.parse(line);
+        if (ev.type === "step") {
+          const status = live[ev.index].querySelector(".status");
+          status.textContent = ev.status === "running" ? "Searching…"
+            : ev.status === "failed" ? `Failed: ${ev.message}`
+            : ev.found.length ? `Found ${ev.found.length} new source(s)` : "Nothing new found";
+          for (const s of ev.found || []) {
+            sourceUrls[s.n] = s.url;
+            $("sources").insertAdjacentHTML("beforeend", `<li>${s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a>` : esc(s.title) + " (internal doc)"}</li>`);
+          }
+        } else if (ev.type === "token") {
+          md += ev.text;
+          $("report").innerHTML = render(md);
+        } else if (ev.type === "error") {
+          say(ev.message, true);
+          if (!md) $("report").innerHTML = "";
+        }
+      }
+    }
+  } catch (err) { say(err.message, true); }
+  $("run-btn").disabled = $("plan-btn").disabled = false;
+};
+
+// Small Markdown subset: headings, lists, bold, italics, and [n] citations linked to the sources.
+function render(md) {
+  const inline = (s) => esc(s)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*(.+?)\*/g, "<em>$1</em>")
+    .replace(/\[(\d+)\]/g, (m, n) => sourceUrls[n] ? `<sup><a href="${esc(sourceUrls[n])}" target="_blank" rel="noopener">[${n}]</a></sup>` : `<sup>[${n}]</sup>`);
+  let html = "", list = false;
+  for (const line of md.split("\n")) {
+    const item = line.match(/^\s*[-*]\s+(.*)/);
+    if (!item && list) { html += "</ul>"; list = false; }
+    const h = line.match(/^(#{1,4})\s+(.*)/);
+    if (h) html += `<h2>${inline(h[2])}</h2>`;
+    else if (item) { if (!list) { html += "<ul>"; list = true; } html += `<li>${inline(item[1])}</li>`; }
+    else if (line.trim()) html += `<p>${inline(line)}</p>`;
+  }
+  return html + (list ? "</ul>" : "");
+}
+</script>
+</body>
+</html>
